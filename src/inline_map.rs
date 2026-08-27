@@ -140,14 +140,19 @@ impl<K: Hash + Eq, V, const N: usize> Extend<(K, V)> for InlineMap<K, V, N> {
 impl<K: Hash + Eq, V, const N: usize> InlineMap<K, V, N> {
     /// Clears the map, removing all key-value pairs.
     pub fn clear(&mut self) {
+        // Retire the entries before destroying them. If `K::drop` or `V::drop`
+        // panics, `self.len` no longer covers the destroyed slots, so the
+        // destructor cannot revisit them.
+        let len = self.len;
+        self.len = 0;
+
         // Drop all initialized elements
-        for i in 0..self.len {
+        for i in 0..len {
             unsafe {
                 std::ptr::drop_in_place(self.keys[i].as_mut_ptr());
                 std::ptr::drop_in_place(self.values[i].as_mut_ptr());
             }
         }
-        self.len = 0;
     }
 
     /// Returns a reference to the value corresponding to the key.
@@ -223,8 +228,10 @@ impl<K: Hash + Eq, V, const N: usize> InlineMap<K, V, N> {
             if unsafe { self.keys[i].assume_init_ref() } == key {
                 // Read the value to return
                 let removed_value = unsafe { std::ptr::read(self.values[i].as_ptr()) };
-                // Drop the key
-                unsafe { std::ptr::drop_in_place(self.keys[i].as_mut_ptr()) };
+                // Move the key out too, and drop it only after the shift and the
+                // length decrement have retired the slot. Dropping it here would
+                // leave a destroyed key inside `0..len` if `K::drop` panicked.
+                let removed_key = unsafe { std::ptr::read(self.keys[i].as_ptr()) };
 
                 // Shift remaining elements left
                 for j in i..self.len - 1 {
@@ -235,6 +242,8 @@ impl<K: Hash + Eq, V, const N: usize> InlineMap<K, V, N> {
                 }
 
                 self.len -= 1;
+
+                drop(removed_key);
                 return Some(removed_value);
             }
         }
@@ -277,12 +286,24 @@ impl<K: Hash + Eq, V, const N: usize> InlineMap<K, V, N> {
         existing_index: Option<usize>,
     ) -> Option<V> {
         if let Some(i) = existing_index {
+            // `existing_index` comes from safe code, so it must not be trusted.
+            // An index at or past `len` names a slot that was never written.
+            assert!(
+                i < self.len,
+                "existing_index (is {}) should be < len (is {})",
+                i,
+                self.len
+            );
+
             // Key exists at index i, update the value
             let old_value = unsafe { std::ptr::read(self.values[i].as_ptr()) };
             self.values[i] = MaybeUninit::new(value);
-            // Drop the old key and replace with new one (in case K has interior data)
-            unsafe { std::ptr::drop_in_place(self.keys[i].as_mut_ptr()) };
+            // Move the old key out and install the new one before dropping it.
+            // Dropping first would leave a destroyed key inside `0..len` if
+            // `K::drop` panicked.
+            let old_key = unsafe { std::ptr::read(self.keys[i].as_ptr()) };
             self.keys[i] = MaybeUninit::new(key);
+            drop(old_key);
             Some(old_value)
         } else {
             // Key doesn't exist, add at the end
@@ -419,5 +440,109 @@ impl<K: Hash + Eq, V, const N: usize> InlineMap<K, V, N> {
             result.push((key, value));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InlineMap;
+    use std::cell::Cell;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    thread_local! {
+        static DROPS: Cell<usize> = const { Cell::new(0) };
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[derive(PartialEq, Eq, Hash)]
+    struct Boom(u64);
+
+    impl Drop for Boom {
+        fn drop(&mut self) {
+            DROPS.with(|d| d.set(d.get() + 1));
+            if ARMED.with(|a| a.replace(false)) {
+                panic!("key Drop panics");
+            }
+        }
+    }
+
+    fn fill() -> InlineMap<Boom, u64, 8> {
+        let mut m = InlineMap::new();
+        for i in 0..4 {
+            m.insert(Boom(i), i);
+        }
+        m
+    }
+
+    /// A panicking key `Drop` must not leave a destroyed slot inside `0..len`.
+    #[test]
+    fn panic_safety_does_not_double_free() {
+        // `clear`
+        DROPS.with(|d| d.set(0));
+        {
+            let mut m = fill();
+            ARMED.with(|a| a.set(true));
+            let r = catch_unwind(AssertUnwindSafe(|| m.clear()));
+            ARMED.with(|a| a.set(false));
+            assert!(r.is_err(), "clear: the armed Drop should have panicked");
+        }
+        // Four keys exist. Fewer drops mean a leak, which is sound; more mean a
+        // key was destroyed twice.
+        assert!(
+            DROPS.with(|d| d.get()) <= 4,
+            "clear: {} drops for 4 keys",
+            DROPS.with(|d| d.get())
+        );
+
+        // `remove`
+        DROPS.with(|d| d.set(0));
+        {
+            let mut m = fill();
+            let probe = Boom(1);
+            ARMED.with(|a| a.set(true));
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                let _ = m.remove(&probe);
+            }));
+            ARMED.with(|a| a.set(false));
+            assert!(r.is_err(), "remove: the armed Drop should have panicked");
+        }
+        // Four stored keys plus the probe.
+        assert!(
+            DROPS.with(|d| d.get()) <= 5,
+            "remove: {} drops for 4 keys plus one probe",
+            DROPS.with(|d| d.get())
+        );
+
+        // `insert_with_hint` update path
+        DROPS.with(|d| d.set(0));
+        {
+            let mut m = fill();
+            ARMED.with(|a| a.set(true));
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                let _ = m.insert_with_hint(Boom(1), 99, Some(1));
+            }));
+            ARMED.with(|a| a.set(false));
+            assert!(
+                r.is_err(),
+                "insert_with_hint: the armed Drop should have panicked"
+            );
+        }
+        // Four stored keys plus the replacement key.
+        assert!(
+            DROPS.with(|d| d.get()) <= 5,
+            "insert_with_hint: {} drops for 4 keys plus one replacement",
+            DROPS.with(|d| d.get())
+        );
+    }
+
+    /// `insert_with_hint` takes an index from safe code and must not trust it.
+    #[test]
+    #[should_panic(expected = "existing_index")]
+    fn insert_with_hint_rejects_out_of_range_index() {
+        let mut m: InlineMap<u64, u64, 8> = InlineMap::new();
+        m.insert(0, 0);
+        // Slot 3 was never written; without a bounds check this reads
+        // uninitialized memory and runs drop glue on an uninitialized key.
+        let _ = m.insert_with_hint(1, 1, Some(3));
     }
 }
